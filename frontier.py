@@ -9,6 +9,10 @@ class Frontier:
         self.y = y
         self.size = size
 
+        # safe cell the rover drives to in order to see this frontier
+        self.goal = None
+        self.distance = 0.0
+
 
 class FrontierDetector:
 
@@ -17,49 +21,42 @@ class FrontierDetector:
         self.minimumSize = minimumSize
 
     # find groups of free cells beside unknown space
-    def detect(self, grid):
+    def detect(self, gridMap):
 
-        rows = len(grid)
-        cols = len(grid[0])
+        grid = gridMap.getGrid()
 
         visited = set()
         frontiers = []
 
-        for y in range(rows):
+        # sorted so the same seed always gives the same run
+        for x, y in sorted(gridMap.freeCells):
 
-            for x in range(cols):
+            if (x, y) in visited:
+                continue
 
-                if (x, y) in visited:
-                    continue
+            if not self.isFrontier(grid, x, y):
+                continue
 
-                if not self.isFrontier(grid, x, y):
-                    continue
+            cluster = self.buildCluster(
+                grid,
+                x,
+                y,
+                visited
+            )
 
-                cluster = self.buildCluster(
-                    grid,
-                    x,
-                    y,
-                    visited
+            # an opening smaller than the rover cannot be a passage
+            if len(cluster) < self.minimumSize:
+                continue
+
+            targetX, targetY = self.chooseClusterTarget(cluster)
+
+            frontiers.append(
+                Frontier(
+                    targetX,
+                    targetY,
+                    len(cluster)
                 )
-
-                if len(cluster) < self.minimumSize:
-                    continue
-
-                target = self.chooseClusterTarget(
-                    grid,
-                    cluster
-                )
-
-                if target is None:
-                    continue
-
-                frontiers.append(
-                    Frontier(
-                        target[0],
-                        target[1],
-                        len(cluster)
-                    )
-                )
+            )
 
         return frontiers
 
@@ -95,21 +92,13 @@ class FrontierDetector:
         return cluster
 
     # choose a real free cell closest to cluster center
-    def chooseClusterTarget(self, grid, cluster):
+    def chooseClusterTarget(self, cluster):
 
         centerX = sum(point[0] for point in cluster) / len(cluster)
         centerY = sum(point[1] for point in cluster) / len(cluster)
 
-        candidates = [
-            point for point in cluster
-            if self.isSafe(grid, point[0], point[1])
-        ]
-
-        if not candidates:
-            return None
-
         return min(
-            candidates,
+            cluster,
             key=lambda point: (
                 (point[0] - centerX) ** 2 +
                 (point[1] - centerY) ** 2
@@ -147,27 +136,3 @@ class FrontierDetector:
                 return True
 
         return False
-
-    # keep targets away from known wall cells
-    def isSafe(self, grid, x, y):
-
-        rows = len(grid)
-        cols = len(grid[0])
-
-        for offsetY in range(-1, 2):
-
-            for offsetX in range(-1, 2):
-
-                checkX = x + offsetX
-                checkY = y + offsetY
-
-                if not (
-                    0 <= checkX < cols and
-                    0 <= checkY < rows
-                ):
-                    return False
-
-                if grid[checkY][checkX] == 1:
-                    return False
-
-        return True

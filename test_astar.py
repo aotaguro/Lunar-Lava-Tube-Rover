@@ -1,7 +1,8 @@
 from astar import AStar  # import the A* pathfinding implementation
 
 
-astar = AStar()  # create an instance of the A* solver
+# clearance is 0 because this map is too small to also keep a gap to the walls
+astar = AStar(clearance=0)  # create an instance of the A* solver
 
 
 # testGrid: 0 = walkable, 1 = obstacle
@@ -27,3 +28,8 @@ if len(path) > 0:
     print("A* SUCCESS")  # path found
 else:
     print("A* FAILED")  # no path found
+
+
+# stop with an error if the path is wrong
+assert path[0] == (0, 0) and path[-1] == (4, 4)
+assert all(testGrid[y][x] == 0 for x, y in path)

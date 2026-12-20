@@ -1,8 +1,9 @@
+import argparse
+import math
+
 from direct.gui.OnscreenText import OnscreenText
 from direct.showbase.ShowBase import ShowBase
 from direct.task import Task
-import math
-
 from panda3d.core import (
     AmbientLight,
     DirectionalLight,
@@ -12,35 +13,28 @@ from panda3d.core import (
     Vec4
 )
 
-from astar import AStar
-from camera_sensor import CameraSensor
-from frontier import FrontierDetector
-from frontier_planner import FrontierPlanner
-from lidar import LidarSensor
+from caves import CAVE_NAMES
 from map_view import MapView
-from occupancy_grid import OccupancyGrid
-from path_follower import PathFollower
-from pointcloud import PointCloud
-from rover import Rover
-from visual_frontier_planner import VisualFrontierPlanner
+from settings import Settings
+from simulation import Simulation
 from visual_map_view import VisualMapView
-from visual_occupancy_grid import VisualOccupancyGrid
 from world import World
 
 
 class LavaTubeSim(ShowBase):
 
-    def __init__(self):
+    def __init__(self, caveName, poseMode, seed):
 
         ShowBase.__init__(self)
 
         # create world
         self.world = World(
             self.render,
-            self.loader
+            caveName
         )
 
-        self.lavaTube = self.world.getTube()
+        # the generated caves have no floor, so keep the background dark
+        self.setBackgroundColor(0.12, 0.11, 0.1)
 
         # camera position
         self.disableMouse()
@@ -61,56 +55,25 @@ class LavaTubeSim(ShowBase):
         sunNP.setHpr(-45, -45, 0)
         self.render.setLight(sunNP)
 
-        # rover systems
-        self.rover = Rover(
-            self.render,
-            self.loader
+        # rover, sensors and navigation are all inside the simulation
+        # each sensor has its own map and its own pose estimate
+        self.simulation = Simulation(
+            self.world,
+            Settings(poseMode=poseMode),
+            seed=seed,
+            loader=self.loader,
+            withCamera=True
         )
 
-        self.lidar = LidarSensor(
-            self.rover,
-            self.world
-        )
+        self.rover = self.simulation.rover
 
-        self.visualCamera = CameraSensor(
-            self.rover,
-            self.world
-        )
+        self.lidarNavigator, self.visualNavigator = self.simulation.navigators
 
         self.lidarLines = self.render.attachNewNode("LiDAR")
-        self.cameraLines = self.render.attachNewNode("VisualCamera")
+        self.cameraLines = self.render.attachNewNode("ForwardSensor")
 
-        self.pointCloud = PointCloud()
-
-        # lidar map
-        self.map = OccupancyGrid(
-            160,
-            160,
-            1
-        )
-
-        # separate visual map
-        self.visualMap = VisualOccupancyGrid(
-            160,
-            160,
-            1
-        )
-
-        # lidar exploration systems
-        self.frontier = FrontierDetector()
-        self.planner = FrontierPlanner()
-
-        # visual exploration systems
-        self.visualFrontier = FrontierDetector()
-        self.visualPlanner = VisualFrontierPlanner()
-
-        self.astar = AStar(clearance=1)
-        self.pathFollower = PathFollower()
-
-        self.currentPath = []
-        self.currentTarget = None
+        self.unusedTime = 0.0
         self.lastStatusTime = -1
-
         self.navigationMode = "lidar"
 
         self.cameraDistance = 8
@@ -119,13 +82,13 @@ class LavaTubeSim(ShowBase):
         # lidar slam map
         self.mapView = MapView(
             self.a2dTopRight,
-            self.map
+            self.lidarNavigator.map
         )
 
-        # visual slam map
+        # forward facing sensor map
         self.visualMapView = VisualMapView(
             self.a2dTopLeft,
-            self.visualMap
+            self.visualNavigator.map
         )
 
         self.modeText = OnscreenText(
@@ -138,7 +101,7 @@ class LavaTubeSim(ShowBase):
         )
 
         self.controlText = OnscreenText(
-            text="L = LiDAR navigation   V = Visual navigation",
+            text="L = LiDAR navigation   V = Forward sensor navigation",
             pos=(0, 0.83),
             scale=0.035,
             align=TextNode.ACenter,
@@ -171,35 +134,18 @@ class LavaTubeSim(ShowBase):
 
         self.navigationMode = mode
 
-        self.pathFollower.clearPath()
-        self.currentPath = []
-        self.currentTarget = None
+        self.simulation.active.clearTarget()
 
         if mode == "visual":
-            self.modeText.setText("NAVIGATION: VISUAL CAMERA")
+            self.simulation.active = self.visualNavigator
+            self.modeText.setText("NAVIGATION: FORWARD SENSOR")
         else:
+            self.simulation.active = self.lidarNavigator
             self.modeText.setText("NAVIGATION: LIDAR")
 
         print(
             "NAVIGATION MODE:",
             mode.upper()
-        )
-
-    # return the systems used by the selected navigation mode
-    def getActiveNavigation(self):
-
-        if self.navigationMode == "visual":
-
-            return (
-                self.visualMap,
-                self.visualFrontier,
-                self.visualPlanner
-            )
-
-        return (
-            self.map,
-            self.frontier,
-            self.planner
         )
 
     # draw lidar beams
@@ -208,249 +154,92 @@ class LavaTubeSim(ShowBase):
         self.lidarLines.removeNode()
         self.lidarLines = self.render.attachNewNode("LiDAR")
 
-        if self.navigationMode != "lidar":
-            return
-
-        lines = LineSegs()
-        lines.setThickness(2)
-        lines.setColor(0, 1, 0, 1)
-
-        for hit in self.lidar.scanPoints:
-
-            lines.moveTo(
-                hit.startX,
-                hit.startY,
-                hit.startZ
+        if self.navigationMode == "lidar":
+            self.drawBeams(
+                self.simulation.lidar.beams,
+                self.lidarLines,
+                (0, 1, 0, 1)
             )
 
-            lines.drawTo(
-                hit.endX,
-                hit.endY,
-                hit.endZ
-            )
-
-        NodePath(lines.create()).reparentTo(
-            self.lidarLines
-        )
-
-    # draw camera field of view rays
+    # draw forward facing sensor beams
     def drawCameraSensor(self):
 
         self.cameraLines.removeNode()
-        self.cameraLines = self.render.attachNewNode("VisualCamera")
+        self.cameraLines = self.render.attachNewNode("ForwardSensor")
 
-        if self.navigationMode != "visual":
-            return
+        # draw every second ray so the display stays clear
+        if self.navigationMode == "visual":
+            self.drawBeams(
+                self.simulation.camera.beams[::2],
+                self.cameraLines,
+                (1, 0.75, 0, 1)
+            )
+
+    def drawBeams(self, beams, parent, color):
 
         lines = LineSegs()
         lines.setThickness(2)
-        lines.setColor(1, 0.75, 0, 1)
+        lines.setColor(*color)
 
-        # draw every second ray so the display stays clear
-        for hit in self.visualCamera.scanPoints[::2]:
+        for start, end in beams:
+            lines.moveTo(start)
+            lines.drawTo(end)
 
-            lines.moveTo(
-                hit.startX,
-                hit.startY,
-                hit.startZ
-            )
+        NodePath(lines.create()).reparentTo(parent)
 
-            lines.drawTo(
-                hit.endX,
-                hit.endY,
-                hit.endZ
-            )
+    # print map and position status twice per second
+    def printStatus(self):
 
-        NodePath(lines.create()).reparentTo(
-            self.cameraLines
-        )
-
-    # choose target and create path on selected map
-    def createPath(self, frontiers, gridMap, planner):
-
-        self.currentTarget = planner.chooseFrontier(
-            self.rover,
-            frontiers,
-            gridMap
-        )
-
-        if self.currentTarget is None:
-            return
-
-        roverModel = self.rover.getModel()
-
-        roverGX, roverGY = gridMap.worldToGrid(
-            roverModel.getX(),
-            roverModel.getY()
-        )
-
-        self.currentPath = self.astar.findPath(
-            gridMap.getGrid(),
-            roverGX,
-            roverGY,
-            self.currentTarget.x,
-            self.currentTarget.y
-        )
-
-        if not self.currentPath:
-
-            planner.addFailed(
-                self.currentTarget
-            )
-
-            self.currentTarget = None
-            return
-
-        self.pathFollower.setPath(
-            self.currentPath
-        )
-
-        print(
-            "NEW",
-            self.navigationMode.upper(),
-            "TARGET:",
-            self.currentTarget.x,
-            self.currentTarget.y,
-            "PATH LENGTH:",
-            len(self.currentPath)
-        )
-
-    # print sensor and map status twice per second
-    def printStatus(
-        self,
-        task,
-        lidarScan,
-        visualScan,
-        lidarFrontiers,
-        visualFrontiers
-    ):
-
-        currentTime = int(task.time * 2)
+        currentTime = int(self.simulation.time * 2)
 
         if currentTime == self.lastStatusTime:
             return
 
         self.lastStatusTime = currentTime
 
-        lidarHits = sum(
-            1 for ray in lidarScan
-            if ray.hit
-        )
+        active = self.simulation.active
 
-        visualHits = sum(
-            1 for ray in visualScan
-            if ray.hit
-        )
+        if self.simulation.trace:
 
-        print(
-            "Mode:",
-            self.navigationMode,
-            "LiDAR hits:",
-            lidarHits,
-            "LiDAR frontiers:",
-            len(lidarFrontiers),
-            "Camera hits:",
-            visualHits,
-            "Visual frontiers:",
-            len(visualFrontiers)
-        )
+            print(
+                "Mode:",
+                self.navigationMode,
+                "Frontiers:",
+                len(active.frontiers),
+                "Position error:",
+                round(self.simulation.trace[-1][2], 2),
+                "Collisions:",
+                self.simulation.collisions,
+                "Finished:",
+                active.finished
+            )
 
     # update simulation
     def update(self, task):
 
-        dt = globalClock.getDt()
+        # the simulation always uses the same time step,
+        # so the frame rate does not change the result
+        self.unusedTime += min(globalClock.getDt(), 0.2)
 
-        # update physics
-        self.world.update(dt)
-
-        # lidar mapping stays independent
-        lidarScan = self.lidar.scan()
-        self.pointCloud.createPointCloud(lidarScan)
-        self.map.update(lidarScan)
-
-        # camera mapping does not use lidar data
-        visualScan = self.visualCamera.scan()
-        self.visualMap.update(visualScan)
-
-        lidarFrontiers = self.frontier.detect(
-            self.map.getGrid()
-        )
-
-        visualFrontiers = self.visualFrontier.detect(
-            self.visualMap.getGrid()
-        )
-
-        activeMap, activeFrontier, activePlanner = self.getActiveNavigation()
-
-        if self.navigationMode == "visual":
-            activeFrontiers = visualFrontiers
-        else:
-            activeFrontiers = lidarFrontiers
-
-        # replan if current movement becomes blocked
-        if self.pathFollower.isBlocked():
-
-            if self.currentTarget is not None:
-                activePlanner.addFailed(self.currentTarget)
-
-            self.pathFollower.clearPath()
-            self.currentPath = []
-            self.currentTarget = None
-
-        # finish current target
-        if (
-            self.currentTarget is not None
-            and
-            self.pathFollower.finished()
-        ):
-
-            activePlanner.addVisited(
-                self.currentTarget
-            )
-
-            print(
-                "FRONTIER COMPLETE:",
-                self.currentTarget.x,
-                self.currentTarget.y
-            )
-
-            self.currentPath = []
-            self.currentTarget = None
-
-        # choose the next target from only the active map
-        if self.currentTarget is None and activeFrontiers:
-
-            self.createPath(
-                activeFrontiers,
-                activeMap,
-                activePlanner
-            )
-
-        # move using only the active navigation map
-        self.pathFollower.update(
-            self.rover,
-            activeMap,
-            self.world,
-            dt
-        )
+        while self.unusedTime >= self.simulation.settings.timeStep:
+            self.simulation.step()
+            self.unusedTime -= self.simulation.settings.timeStep
 
         self.drawLidar()
         self.drawCameraSensor()
 
         # show both maps at the same time
-        self.mapView.draw(
-            task.time,
-            self.rover,
-            self.currentPath if self.navigationMode == "lidar" else [],
-            self.currentTarget if self.navigationMode == "lidar" else None
-        )
+        for view, navigator in [
+            (self.mapView, self.lidarNavigator),
+            (self.visualMapView, self.visualNavigator)
+        ]:
 
-        self.visualMapView.draw(
-            task.time,
-            self.rover,
-            self.currentPath if self.navigationMode == "visual" else [],
-            self.currentTarget if self.navigationMode == "visual" else None
-        )
+            view.draw(
+                task.time,
+                navigator.estimator.getPose(),
+                navigator.currentPath,
+                navigator.currentTarget
+            )
 
         # camera follows behind rover
         roverModel = self.rover.getModel()
@@ -471,16 +260,28 @@ class LavaTubeSim(ShowBase):
             roverModel.getZ() + 0.5
         )
 
-        self.printStatus(
-            task,
-            lidarScan,
-            visualScan,
-            lidarFrontiers,
-            visualFrontiers
-        )
+        self.printStatus()
 
         return Task.cont
 
 
-app = LavaTubeSim()
-app.run()
+if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("--cave", choices=CAVE_NAMES, default="lunar_tube")
+    parser.add_argument(
+        "--pose",
+        choices=["scan_matching", "odometry", "perfect"],
+        default="scan_matching"
+    )
+    parser.add_argument("--seed", type=int, default=0)
+
+    arguments = parser.parse_args()
+
+    app = LavaTubeSim(
+        arguments.cave,
+        arguments.pose,
+        arguments.seed
+    )
+    app.run()

@@ -2,8 +2,11 @@ from direct.gui.DirectGui import DirectFrame
 from direct.gui.OnscreenText import OnscreenText
 from panda3d.core import CardMaker, PNMImage, TextNode, Texture
 
+from map_view import MapView
 
-class VisualMapView:
+
+# same drawing as the lidar map, only the panel is in the other corner
+class VisualMapView(MapView):
 
     def __init__(self, parent, gridMap):
 
@@ -21,7 +24,7 @@ class VisualMapView:
 
         self.title = OnscreenText(
             parent=self.panel,
-            text="VISUAL MAP",
+            text="FORWARD SENSOR MAP",
             pos=(0.38, 0.025),
             scale=0.055,
             align=TextNode.ACenter,
@@ -48,7 +51,7 @@ class VisualMapView:
         self.texture = Texture("visualMapTexture")
 
         card = CardMaker("visualMapCard")
-        card.setFrame(0.04, 0.72, -0.72, -0.04)
+        card.setFrame(*self.getMapFrame(0.38))
 
         self.mapCard = self.panel.attachNewNode(
             card.generate()
@@ -60,120 +63,9 @@ class VisualMapView:
 
         self.lastDrawTime = -1
 
-    # update visual map
-    def draw(self, taskTime, rover, path, target):
+        # start with a fully unknown map
+        self.image.fill(0.18, 0.18, 0.18)
+        self.image.alphaFill(1)
 
-        drawTime = int(taskTime * 5)
-
-        if drawTime == self.lastDrawTime:
-            return
-
-        self.lastDrawTime = drawTime
-
-        grid = self.gridMap.getGrid()
-
-        unknown = 0
-        free = 0
-        walls = 0
-
-        for y in range(self.height):
-
-            imageY = self.height - 1 - y
-
-            for x in range(self.width):
-
-                cell = grid[y][x]
-
-                if cell == -1:
-                    color = (0.18, 0.18, 0.18, 1)
-                    unknown += 1
-
-                elif cell == 0:
-                    color = (0.82, 0.82, 0.82, 1)
-                    free += 1
-
-                else:
-                    color = (0.02, 0.02, 0.02, 1)
-                    walls += 1
-
-                self.image.setXelA(
-                    x,
-                    imageY,
-                    color[0],
-                    color[1],
-                    color[2],
-                    color[3]
-                )
-
-        for pathX, pathY in path:
-
-            if self.gridMap.isInside(pathX, pathY):
-
-                self.image.setXelA(
-                    pathX,
-                    self.height - 1 - pathY,
-                    0.15,
-                    0.45,
-                    1,
-                    1
-                )
-
-        if target is not None:
-
-            if self.gridMap.isInside(target.x, target.y):
-
-                self.drawMarker(
-                    target.x,
-                    target.y,
-                    1,
-                    0.15,
-                    0.1
-                )
-
-        roverModel = rover.getModel()
-
-        roverX, roverY = self.gridMap.worldToGrid(
-            roverModel.getX(),
-            roverModel.getY()
-        )
-
-        if self.gridMap.isInside(roverX, roverY):
-
-            self.drawMarker(
-                roverX,
-                roverY,
-                0.1,
-                1,
-                0.2
-            )
-
-        self.texture.load(
-            self.image
-        )
-
-        self.status.setText(
-            "Unknown: " + str(unknown) +
-            "  Free: " + str(free) +
-            "  Walls: " + str(walls)
-        )
-
-    # draw a larger map marker
-    def drawMarker(self, centerX, centerY, red, green, blue):
-
-        for offsetY in range(-1, 2):
-
-            for offsetX in range(-1, 2):
-
-                x = centerX + offsetX
-                y = centerY + offsetY
-
-                if self.gridMap.isInside(x, y):
-
-                    self.image.setXelA(
-                        x,
-                        self.height - 1 - y,
-                        red,
-                        green,
-                        blue,
-                        1
-                    )
+        # cells covered by the path and markers in the last drawing
+        self.markedCells = set()

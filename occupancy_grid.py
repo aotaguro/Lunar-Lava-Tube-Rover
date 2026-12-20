@@ -1,24 +1,40 @@
+import math
+
+
 class OccupancyGrid:
 
-    def __init__(self, width, height, cellSize):
+    # bounds are (smallest x, smallest y, largest x, largest y) in meters
+    def __init__(self, bounds, cellSize):
 
-        self.width = width
-        self.height = height
         self.cellSize = cellSize
 
-        # keep rover centered left and right
-        self.originX = width // 2
+        # grid position of world position (0, 0)
+        self.originX = math.ceil(-bounds[0] / cellSize)
+        self.originY = math.ceil(-bounds[1] / cellSize)
 
-        # start rover near bottom so the map extends deeper into cave
-        self.originY = 30
+        self.width = self.originX + math.ceil(bounds[2] / cellSize) + 1
+        self.height = self.originY + math.ceil(bounds[3] / cellSize) + 1
 
         # -1 = unknown
         # 0 = free
         # 1 = obstacle
         self.grid = [
-            [-1 for _ in range(width)]
-            for _ in range(height)
+            [-1 for _ in range(self.width)]
+            for _ in range(self.height)
         ]
+
+        # log-odds of every seen cell being a wall
+        # this lets later scans fix a wrong cell instead of keeping it forever
+        self.logOdds = {}
+        self.hitStep = 0.9
+        self.missStep = -0.4
+        self.lowest = -2.0
+        self.highest = 3.5
+
+        self.freeCells = set()
+
+        # cells changed since the map was last drawn
+        self.changedCells = set()
 
     # convert world position into grid position
     def worldToGrid(self, x, y):
@@ -36,48 +52,62 @@ class OccupancyGrid:
 
         return worldX, worldY
 
-    # update map using lidar rays
-    def update(self, lidarHits):
+    # update map using wall points placed from the estimated pose
+    # openPoints are the ends of beams that passed through open space
+    def update(self, pose, points, openPoints=()):
 
-        for hit in lidarHits:
+        startGX, startGY = self.worldToGrid(pose[0], pose[1])
 
-            startGX, startGY = self.worldToGrid(
-                hit.startX,
-                hit.startY
+        hitCells = set()
+        missCells = set()
+
+        for point in points:
+
+            endGX, endGY = self.worldToGrid(point.x, point.y)
+
+            missCells.update(
+                self.getLine(startGX, startGY, endGX, endGY)[:-1]
             )
 
-            endGX, endGY = self.worldToGrid(
-                hit.endX,
-                hit.endY
+            hitCells.add((endGX, endGY))
+
+        for x, y in openPoints:
+
+            missCells.update(
+                self.getLine(startGX, startGY, *self.worldToGrid(x, y))
             )
 
-            cells = self.getLine(
-                startGX,
-                startGY,
-                endGX,
-                endGY
-            )
+        # a cell hit by any beam in this scan is not also counted as free
+        for cell in missCells - hitCells:
+            self.addEvidence(cell, self.missStep)
 
-            freeCells = cells[:-1] if hit.hit else cells
+        for cell in hitCells:
+            self.addEvidence(cell, self.hitStep)
 
-            for x, y in freeCells:
+    # change how sure the map is about one cell
+    def addEvidence(self, cell, step):
 
-                if self.isInside(x, y) and self.grid[y][x] != 1:
-                    self.grid[y][x] = 0
+        x, y = cell
 
-            if hit.hit and self.isInside(endGX, endGY):
-                self.grid[endGY][endGX] = 1
+        if not self.isInside(x, y):
+            return
 
-        # rover cell is always known free space
-        if lidarHits:
+        value = self.logOdds.get(cell, 0.0) + step
+        value = max(self.lowest, min(self.highest, value))
+        self.logOdds[cell] = value
 
-            roverGX, roverGY = self.worldToGrid(
-                lidarHits[0].startX,
-                lidarHits[0].startY
-            )
+        state = 1 if value > 0 else 0
 
-            if self.isInside(roverGX, roverGY):
-                self.grid[roverGY][roverGX] = 0
+        if self.grid[y][x] == state:
+            return
+
+        self.grid[y][x] = state
+        self.changedCells.add(cell)
+
+        if state == 0:
+            self.freeCells.add(cell)
+        else:
+            self.freeCells.discard(cell)
 
     # create cells between two grid positions
     def getLine(self, x0, y0, x1, y1):
@@ -118,37 +148,66 @@ class OccupancyGrid:
             0 <= y < self.height
         )
 
-    def isFree(self, x, y):
+    # every cell touched by a circle around a world position
+    def getFootprint(self, x, y, radius):
 
-        return self.isInside(x, y) and self.grid[y][x] == 0
+        half = self.cellSize / 2
+        centerX, centerY = self.worldToGrid(x, y)
+        reach = math.ceil(radius / self.cellSize) + 1
 
-    def isOccupied(self, x, y):
+        cells = []
 
-        if not self.isInside(x, y):
-            return True
+        for gridY in range(centerY - reach, centerY + reach + 1):
 
-        return self.grid[y][x] == 1
+            for gridX in range(centerX - reach, centerX + reach + 1):
 
-    # check if rover center can safely enter a cell
-    def isSafeCell(self, x, y, clearance=0):
+                cellX, cellY = self.gridToWorld(gridX, gridY)
 
-        if not self.isFree(x, y):
-            return False
+                # distance from the circle center to the closest part of the cell
+                gapX = max(abs(cellX - x) - half, 0)
+                gapY = max(abs(cellY - y) - half, 0)
 
-        for offsetY in range(-clearance, clearance + 1):
+                if math.hypot(gapX, gapY) < radius:
+                    cells.append((gridX, gridY))
 
-            for offsetX in range(-clearance, clearance + 1):
+        return cells
 
-                checkX = x + offsetX
-                checkY = y + offsetY
+    # count cells under the rover that were not observed to be free
+    def countUnsafeCells(self, x, y, radius):
 
-                if not self.isInside(checkX, checkY):
-                    return False
+        return sum(
+            1 for cell in self.getFootprint(x, y, radius)
+            if cell not in self.freeCells
+        )
 
-                if self.grid[checkY][checkX] == 1:
-                    return False
+    # cells where the rover center can be without covering any cell
+    # that is a wall or has not been seen yet
+    def getSafeCells(self, radius):
 
-        return True
+        reach = math.ceil(radius / self.cellSize)
+
+        offsets = [
+            (x, y)
+            for x in range(-reach, reach + 1)
+            for y in range(-reach, reach + 1)
+            if math.hypot(x, y) * self.cellSize < radius
+        ]
+
+        # only non-free cells that touch free space need to be checked
+        border = {
+            (x + offsetX, y + offsetY)
+            for x, y in self.freeCells
+            for offsetX in (-1, 0, 1)
+            for offsetY in (-1, 0, 1)
+        } - self.freeCells
+
+        unsafe = {
+            (x + offsetX, y + offsetY)
+            for x, y in border
+            for offsetX, offsetY in offsets
+        }
+
+        return self.freeCells - unsafe
 
     def getGrid(self):
 

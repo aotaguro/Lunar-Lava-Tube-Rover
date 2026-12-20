@@ -7,6 +7,7 @@ class AStar:
     def __init__(self, clearance=1):
 
         self.clearance = clearance
+        self.safeCells = None
 
     # estimate remaining path distance
     def heuristic(self, x1, y1, x2, y2):
@@ -20,7 +21,10 @@ class AStar:
         )
 
     # find shortest safe path through known free space
-    def findPath(self, grid, startX, startY, goalX, goalY):
+    # safeCells is an optional set of cells where the whole rover fits
+    def findPath(self, grid, startX, startY, goalX, goalY, safeCells=None):
+
+        self.safeCells = safeCells
 
         rows = len(grid)
         cols = len(grid[0])
@@ -158,6 +162,10 @@ class AStar:
 
     # keep planned path away from known walls
     def isSafe(self, grid, x, y, cols, rows):
+
+        # the set already covers the full size of the rover
+        if self.safeCells is not None:
+            return (x, y) in self.safeCells
 
         if not self.isInside(x, y, cols, rows):
             return False

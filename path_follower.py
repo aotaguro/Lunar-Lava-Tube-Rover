@@ -3,119 +3,110 @@ import math
 
 class PathFollower:
 
-    def __init__(self):
+    def __init__(self, settings):
 
+        self.settings = settings
         self.path = []
         self.currentIndex = 0
-        self.speed = 2
         self.blocked = False
         self.blockedFrames = 0
+
+        # lowered when wheel slip is noticed
+        self.speedScale = 1.0
+
+        # steps where the rover moved while its map said it was not clear
+        self.recoveryMoves = 0
 
     # give follower a new path
     def setPath(self, path):
 
         self.path = path
-        self.currentIndex = 1 if len(path) > 1 else len(path)
+        self.currentIndex = 1 if len(path) > 1 else 0
         self.blocked = False
         self.blockedFrames = 0
 
     # clear current path
     def clearPath(self):
 
-        self.path = []
-        self.currentIndex = 0
-        self.blocked = False
-        self.blockedFrames = 0
+        self.setPath([])
 
-    # move rover along path
-    def update(self, rover, gridMap, world, dt):
+    # work out how far to drive and turn during this step
+    # only the estimated pose and the rover's own map are used
+    def getCommand(self, pose, gridMap, dt):
 
         if self.finished():
-            return
+            return 0.0, 0.0
 
-        gridX, gridY = self.path[self.currentIndex]
-
-        if not gridMap.isSafeCell(
-            gridX,
-            gridY,
-            clearance=1
-        ):
-            self.setBlocked()
-            return
+        x, y, heading = pose
 
         targetX, targetY = gridMap.gridToWorld(
-            gridX,
-            gridY
+            *self.path[self.currentIndex]
         )
 
-        model = rover.getModel()
+        distance = math.hypot(targetX - x, targetY - y)
 
-        currentX = model.getX()
-        currentY = model.getY()
-
-        directionX = targetX - currentX
-        directionY = targetY - currentY
-
-        distance = math.hypot(
-            directionX,
-            directionY
-        )
-
-        if distance < 0.3:
+        if distance < 0.2:
             self.currentIndex += 1
             self.blockedFrames = 0
-            return
+            return 0.0, 0.0
 
-        directionX /= distance
-        directionY /= distance
+        angle = self.wrap(
+            math.atan2(targetY - y, targetX - x) - heading
+        )
+
+        turn = self.limitTurn(angle, dt)
+
+        # turn on the spot first when facing the wrong way
+        if abs(angle) > math.radians(10):
+            return 0.0, turn
 
         movement = min(
-            self.speed * dt,
+            self.settings.speed * self.speedScale * dt,
             distance
         )
 
-        newX = currentX + directionX * movement
-        newY = currentY + directionY * movement
+        if not self.isMoveSafe(pose, movement, turn, gridMap):
+            self.setBlocked()
+            return 0.0, 0.0
 
-        newGX, newGY = gridMap.worldToGrid(
-            newX,
-            newY
+        self.blockedFrames = 0
+
+        return movement, turn
+
+    # every cell under the rover must be observed free before it moves there
+    def isMoveSafe(self, pose, movement, turn, gridMap):
+
+        x, y, heading = pose
+        radius = self.settings.getBodyRadius()
+
+        unsafe = gridMap.countUnsafeCells(
+            x + math.cos(heading + turn / 2) * movement,
+            y + math.sin(heading + turn / 2) * movement,
+            radius
         )
 
-        if not gridMap.isSafeCell(
-            newGX,
-            newGY,
-            clearance=1
-        ):
-            self.setBlocked()
-            return
+        if unsafe == 0:
+            return True
 
-        lidarHeight = model.getZ() + 0.8
+        # if the map changed and the rover is already on unsafe cells,
+        # it may only make moves that do not cover more of them
+        if unsafe <= gridMap.countUnsafeCells(x, y, radius):
+            self.recoveryMoves += 1
+            return True
 
-        if not world.isRoverMoveClear(
-            currentX,
-            currentY,
-            newX,
-            newY,
-            lidarHeight,
-            radius=1.1
-        ):
-            self.setBlocked()
-            return
+        return False
 
-        heading = math.degrees(
-            math.atan2(
-                directionY,
-                directionX
-            )
-        ) - 90
+    # turn as fast as allowed without passing the wanted angle
+    def limitTurn(self, angle, dt):
 
-        model.setH(heading)
-        model.setX(newX)
-        model.setY(newY)
+        limit = math.radians(self.settings.turnRate) * dt
 
-        self.blocked = False
-        self.blockedFrames = 0
+        return max(-limit, min(limit, angle))
+
+    # keep an angle between -180 and 180 degrees
+    def wrap(self, angle):
+
+        return math.atan2(math.sin(angle), math.cos(angle))
 
     def setBlocked(self):
 
@@ -130,7 +121,4 @@ class PathFollower:
 
     def finished(self):
 
-        return (
-            not self.path or
-            self.currentIndex >= len(self.path)
-        )
+        return self.currentIndex >= len(self.path)

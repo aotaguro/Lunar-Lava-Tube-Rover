@@ -1,0 +1,7 @@
+# simulation (tested with Python 3.13.5)
+panda3d==1.10.16
+panda3d-gltf==1.3.0
+panda3d-simplepbr==0.13.1
+
+# only needed for make_figures.py
+matplotlib==3.11.2

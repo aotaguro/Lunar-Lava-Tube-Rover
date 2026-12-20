@@ -21,7 +21,7 @@ class MapView:
 
         self.title = OnscreenText(
             parent=self.panel,
-            text="SLAM MAP",
+            text="LIDAR MAP",
             pos=(-0.38, 0.025),
             scale=0.055,
             align=TextNode.ACenter,
@@ -49,7 +49,7 @@ class MapView:
         self.texture = Texture("slamMapTexture")
 
         card = CardMaker("slamMapCard")
-        card.setFrame(-0.72, -0.04, -0.72, -0.04)
+        card.setFrame(*self.getMapFrame(-0.38))
 
         self.mapCard = self.panel.attachNewNode(
             card.generate()
@@ -61,8 +61,30 @@ class MapView:
 
         self.lastDrawTime = -1
 
-    # update the visual map
-    def draw(self, taskTime, rover, path, target):
+        # start with a fully unknown map
+        self.image.fill(0.18, 0.18, 0.18)
+        self.image.alphaFill(1)
+
+        # cells covered by the path and markers in the last drawing
+        self.markedCells = set()
+
+    # keep the true shape of the map inside the square panel
+    def getMapFrame(self, center):
+
+        longest = max(self.width, self.height)
+        halfWidth = 0.34 * self.width / longest
+        halfHeight = 0.34 * self.height / longest
+
+        return (
+            center - halfWidth,
+            center + halfWidth,
+            -0.38 - halfHeight,
+            -0.38 + halfHeight
+        )
+
+    # update the map picture
+    # pose is where the rover thinks it is, not the true position
+    def draw(self, taskTime, pose, path, target):
 
         drawTime = int(taskTime * 5)
 
@@ -71,95 +93,64 @@ class MapView:
 
         self.lastDrawTime = drawTime
 
-        grid = self.gridMap.getGrid()
+        # only redraw cells that changed, the map is too big to redraw fully
+        for x, y in self.gridMap.changedCells | self.markedCells:
+            self.drawCell(x, y)
 
-        unknown = 0
-        free = 0
-        walls = 0
-
-        for y in range(self.height):
-
-            imageY = self.height - 1 - y
-
-            for x in range(self.width):
-
-                cell = grid[y][x]
-
-                if cell == -1:
-                    color = (0.18, 0.18, 0.18, 1)
-                    unknown += 1
-
-                elif cell == 0:
-                    color = (0.82, 0.82, 0.82, 1)
-                    free += 1
-
-                else:
-                    color = (0.02, 0.02, 0.02, 1)
-                    walls += 1
-
-                self.image.setXelA(
-                    x,
-                    imageY,
-                    color[0],
-                    color[1],
-                    color[2],
-                    color[3]
-                )
+        self.gridMap.changedCells.clear()
+        self.markedCells = set()
 
         # draw current path
-        for pathX, pathY in path:
+        for start, end in zip(path, path[1:]):
 
-            if self.gridMap.isInside(pathX, pathY):
-
-                self.image.setXelA(
-                    pathX,
-                    self.height - 1 - pathY,
-                    0.15,
-                    0.45,
-                    1,
-                    1
-                )
+            for x, y in self.gridMap.getLine(*start, *end):
+                self.drawMark(x, y, 0.15, 0.45, 1)
 
         # draw current target
         if target is not None:
-
-            if self.gridMap.isInside(target.x, target.y):
-
-                self.drawMarker(
-                    target.x,
-                    target.y,
-                    1,
-                    0.15,
-                    0.1
-                )
+            self.drawMarker(target.x, target.y, 1, 0.15, 0.1)
 
         # draw rover position
-        roverModel = rover.getModel()
-
-        roverX, roverY = self.gridMap.worldToGrid(
-            roverModel.getX(),
-            roverModel.getY()
-        )
-
-        if self.gridMap.isInside(roverX, roverY):
-
-            self.drawMarker(
-                roverX,
-                roverY,
-                0.1,
-                1,
-                0.2
-            )
+        roverX, roverY = self.gridMap.worldToGrid(pose[0], pose[1])
+        self.drawMarker(roverX, roverY, 0.1, 1, 0.2)
 
         self.texture.load(
             self.image
         )
 
+        free = len(self.gridMap.freeCells)
+        walls = len(self.gridMap.logOdds) - free
+
         self.status.setText(
-            "Unknown: " + str(unknown) +
+            "Unknown: " + str(self.width * self.height - free - walls) +
             "  Free: " + str(free) +
             "  Walls: " + str(walls)
         )
+
+    # draw one map cell
+    def drawCell(self, x, y):
+
+        shade = {
+            -1: 0.18,
+            0: 0.82,
+            1: 0.02
+        }[self.gridMap.getGrid()[y][x]]
+
+        self.image.setXel(x, self.height - 1 - y, shade, shade, shade)
+
+    # color one cell and remember to erase it next time
+    def drawMark(self, x, y, red, green, blue):
+
+        if self.gridMap.isInside(x, y):
+
+            self.image.setXel(
+                x,
+                self.height - 1 - y,
+                red,
+                green,
+                blue
+            )
+            self.markedCells.add((x, y))
 
     # draw a larger map marker
     def drawMarker(self, centerX, centerY, red, green, blue):
@@ -168,16 +159,10 @@ class MapView:
 
             for offsetX in range(-1, 2):
 
-                x = centerX + offsetX
-                y = centerY + offsetY
-
-                if self.gridMap.isInside(x, y):
-
-                    self.image.setXelA(
-                        x,
-                        self.height - 1 - y,
-                        red,
-                        green,
-                        blue,
-                        1
-                    )
+                self.drawMark(
+                    centerX + offsetX,
+                    centerY + offsetY,
+                    red,
+                    green,
+                    blue
+                )

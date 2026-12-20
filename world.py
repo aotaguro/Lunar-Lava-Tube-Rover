@@ -1,35 +1,132 @@
+import math
+import os
+
 from panda3d.bullet import (
     BulletRigidBodyNode,
     BulletTriangleMesh,
     BulletTriangleMeshShape,
     BulletWorld
 )
-from panda3d.core import Point3, Vec3
+from panda3d.core import (
+    Filename,
+    Geom,
+    GeomNode,
+    GeomTriangles,
+    GeomVertexData,
+    GeomVertexFormat,
+    GeomVertexReader,
+    GeomVertexWriter,
+    Loader,
+    NodePath,
+    Point3,
+    Vec3
+)
+
+from caves import getCaveWalls
 
 
+# walls that close the two open ends of the lava tube model
+# without them beams and the rover can leave the cave
+LUNAR_TUBE_CAPS = [
+    ((-14, -8), (11, -8)),
+    ((60, 130), (91, 130))
+]
+
+
+# true cave, only for making sensor readings, stopping the body and scoring
 class World:
 
-    def __init__(self, render, loader):
+    def __init__(self, render, caveName="lunar_tube"):
 
         self.render = render
-        self.loader = loader
+        self.caveName = caveName
 
-        # create physics world
+        # the whole simulation is 2D at this height
+        self.sensorHeight = -1.2
+
+        # create physics world, only used for ray tests
         self.world = BulletWorld()
-        self.world.setGravity(Vec3(0, 0, -1.62))
 
         # load cave
-        self.lavaTube = self.loader.loadModel("assets/lunarTube.glb")
+        if caveName == "lunar_tube":
+
+            self.lavaTube = self.loadTube()
+            walls = LUNAR_TUBE_CAPS
+
+        else:
+
+            self.lavaTube = NodePath("Cave")
+            walls = getCaveWalls(caveName)
+
         self.lavaTube.reparentTo(self.render)
-        self.lavaTube.setPos(0, 0, 0)
-        self.lavaTube.setScale(3)
-        self.lavaTube.setHpr(0, 90, 0)
+
+        wallPath = self.render.attachNewNode(self.createWallNode(walls))
+        wallPath.setTwoSided(True)
+        wallPath.setColorScale(0.45, 0.42, 0.4, 1)
+        wallPath.wrtReparentTo(self.lavaTube)
 
         # create cave collision
         self.createCollisionMesh()
 
-        # test collision mesh
-        self.testRay()
+    def loadTube(self):
+
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "assets",
+            "lunarTube.glb"
+        )
+
+        model = Loader.getGlobalPtr().loadSync(
+            Filename.fromOsSpecific(path)
+        )
+
+        if model is None:
+            raise RuntimeError("Could not load " + path)
+
+        tube = NodePath(model)
+        tube.setScale(3)
+        tube.setHpr(0, 90, 0)
+
+        return tube
+
+    # turn 2D wall lines into tall vertical walls
+    def createWallNode(self, walls, bottom=-10, top=8):
+
+        data = GeomVertexData(
+            "walls",
+            GeomVertexFormat.getV3n3(),
+            Geom.UHStatic
+        )
+
+        vertex = GeomVertexWriter(data, "vertex")
+        normal = GeomVertexWriter(data, "normal")
+        triangles = GeomTriangles(Geom.UHStatic)
+
+        for i, ((x0, y0), (x1, y1)) in enumerate(walls):
+
+            direction = Vec3(y1 - y0, x0 - x1, 0)
+            direction.normalize()
+
+            for x, y, z in [
+                (x0, y0, bottom),
+                (x1, y1, bottom),
+                (x1, y1, top),
+                (x0, y0, top)
+            ]:
+                vertex.addData3(x, y, z)
+                normal.addData3(direction)
+
+            first = i * 4
+            triangles.addVertices(first, first + 1, first + 2)
+            triangles.addVertices(first, first + 2, first + 3)
+
+        geom = Geom(data)
+        geom.addPrimitive(triangles)
+
+        node = GeomNode("Walls")
+        node.addGeom(geom)
+
+        return node
 
     # create collision from the transformed cave model
     def createCollisionMesh(self):
@@ -38,7 +135,7 @@ class World:
         collisionModel.flattenStrong()
 
         mesh = BulletTriangleMesh()
-        geomCount = 0
+        self.wallSegments = []
 
         for geomNodePath in collisionModel.findAllMatches("**/+GeomNode"):
 
@@ -46,101 +143,100 @@ class World:
 
             for i in range(geomNode.getNumGeoms()):
 
-                mesh.addGeom(geomNode.getGeom(i))
-                geomCount += 1
+                geom = geomNode.getGeom(i)
+                mesh.addGeom(geom)
+                self.wallSegments += self.sliceGeom(geom)
 
-        if geomCount == 0:
-            collisionModel.removeNode()
+        collisionModel.removeNode()
+
+        if not self.wallSegments:
             raise RuntimeError("No cave geometry was found for Bullet collision")
 
-        shape = BulletTriangleMeshShape(
-            mesh,
-            dynamic=False
-        )
-
         body = BulletRigidBodyNode("LavaTube")
-        body.addShape(shape)
+        body.addShape(BulletTriangleMeshShape(mesh, dynamic=False))
 
         self.collisionPath = self.render.attachNewNode(body)
         self.world.attachRigidBody(body)
 
-        collisionModel.removeNode()
+    # cut every triangle at sensor height, this gives the true 2D walls
+    def sliceGeom(self, geom):
 
-        print("Added", geomCount, "geom to Bullet mesh")
-        print("Collision mesh created")
+        geom = geom.decompose()
+        reader = GeomVertexReader(geom.getVertexData(), "vertex")
+        points = []
 
-    # test that the cave collision can be detected
-    def testRay(self):
+        while not reader.isAtEnd():
+            points.append(tuple(reader.getData3()))
 
-        start = Point3(0, 0, 100)
-        end = Point3(0, 0, -100)
+        height = self.sensorHeight
+        segments = []
 
-        result = self.world.rayTestClosest(
-            start,
-            end
+        for primitive in geom.getPrimitives():
+
+            for i in range(primitive.getNumPrimitives()):
+
+                start = primitive.getPrimitiveStart(i)
+                corners = [
+                    points[primitive.getVertex(start + j)]
+                    for j in range(3)
+                ]
+
+                crossing = []
+
+                for a, b in zip(corners, corners[1:] + corners[:1]):
+
+                    if (a[2] < height) == (b[2] < height):
+                        continue
+
+                    part = (height - a[2]) / (b[2] - a[2])
+
+                    crossing.append((
+                        a[0] + part * (b[0] - a[0]),
+                        a[1] + part * (b[1] - a[1])
+                    ))
+
+                if len(crossing) == 2:
+                    segments.append(tuple(crossing))
+
+        return segments
+
+    # smallest box around the cave, with enough space around it
+    # that a map bent by odometry drift still fits
+    def getBounds(self, margin=15):
+
+        xs = [point[0] for wall in self.wallSegments for point in wall]
+        ys = [point[1] for wall in self.wallSegments for point in wall]
+
+        return (
+            min(xs) - margin,
+            min(ys) - margin,
+            max(xs) + margin,
+            max(ys) + margin
         )
 
-        if result.hasHit():
-            print("Hit!")
-            print("Position:", result.getHitPos())
-            print("Normal:", result.getHitNormal())
-        else:
-            print("No hit")
+    # check the outline and diagonals of the rover body against the true cave
+    # this is a physical contact, not something the rover can plan with
+    def isBodyTouchingWall(self, x, y, heading, width, length):
 
-    # check movement using several points around the rover body
-    def isRoverMoveClear(
-        self,
-        startX,
-        startY,
-        endX,
-        endY,
-        z,
-        radius=1.1
-    ):
+        corners = []
 
-        offsets = [
-            (0, 0),
-            (radius, 0),
-            (-radius, 0),
-            (0, radius),
-            (0, -radius),
-            (radius * 0.7, radius * 0.7),
-            (radius * 0.7, -radius * 0.7),
-            (-radius * 0.7, radius * 0.7),
-            (-radius * 0.7, -radius * 0.7)
-        ]
+        for forward, side in [(1, 1), (1, -1), (-1, -1), (-1, 1)]:
 
-        for offsetX, offsetY in offsets:
+            forward *= length / 2
+            side *= width / 2
 
-            start = Point3(
-                startX + offsetX,
-                startY + offsetY,
-                z
-            )
+            corners.append(Point3(
+                x + math.cos(heading) * forward - math.sin(heading) * side,
+                y + math.sin(heading) * forward + math.cos(heading) * side,
+                self.sensorHeight
+            ))
 
-            end = Point3(
-                endX + offsetX,
-                endY + offsetY,
-                z
-            )
+        for a, b in [(0, 1), (1, 2), (2, 3), (3, 0), (0, 2), (1, 3)]:
 
-            result = self.world.rayTestClosest(
-                start,
-                end
-            )
+            if self.world.rayTestClosest(corners[a], corners[b]).hasHit():
+                return True
 
-            if result.hasHit():
-                return False
-
-        return True
-
-    def update(self, dt):
-
-        self.world.doPhysics(
-            dt,
-            4,
-            1.0 / 120.0
-        )
+        return False
 
     def getWorld(self):
 
