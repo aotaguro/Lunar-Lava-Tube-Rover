@@ -1,5 +1,4 @@
 import math
-import os
 
 import numpy as np
 from panda3d.bullet import (
@@ -9,14 +8,12 @@ from panda3d.bullet import (
     BulletWorld
 )
 from panda3d.core import (
-    Filename,
     Geom,
     GeomNode,
     GeomTriangles,
     GeomVertexData,
     GeomVertexFormat,
     GeomVertexReader,
-    Loader,
     NodePath,
     Point3,
     SamplerState,
@@ -24,19 +21,6 @@ from panda3d.core import (
 )
 
 from sim.caves import getHeights, getNoise
-
-
-ASSETS = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "assets"
-)
-
-# walls that close the two open ends of the lava tube model
-# without them beams and the rover can leave the cave
-TUBE_CAPS = [
-    ((-16, -8), (13, -8)),
-    ((58, 130), (93, 130))
-]
 
 
 # turn arrays of points into something Panda3D can draw
@@ -96,54 +80,17 @@ def createRockTexture(size=512):
 # true cave, only for making sensor readings, holding up the rover and scoring
 class World:
 
-    def __init__(self, caveName="lunar_tube"):
+    def __init__(self, caveName="long_tube"):
 
         self.caveName = caveName
 
         # everything that can be drawn hangs under this node
         self.cave = NodePath("Cave")
 
-        # one cave is a model file, the others are made by code
-        if caveName == "lunar_tube":
-            self.loadTube()
-        else:
-            self.createCave()
-
+        self.createCave()
         self.createCollisionMesh()
 
-    # load the lava tube model and close both ends
-    def loadTube(self):
-
-        path = os.path.join(ASSETS, "lunarTube.glb")
-        model = Loader.getGlobalPtr().loadSync(Filename.fromOsSpecific(path))
-
-        if model is None:
-            raise RuntimeError("Could not load " + path)
-
-        tube = NodePath(model)
-        tube.setScale(3)
-        tube.setHpr(0, 90, 0)
-        tube.reparentTo(self.cave)
-        tube.flattenStrong()
-        tube.setTwoSided(True)
-
-        for (x0, y0), (x1, y1) in TUBE_CAPS:
-
-            points = np.array([
-                (x0, y0, -12), (x1, y1, -12), (x1, y1, 10), (x0, y0, 10)
-            ], float)
-
-            cap = createNode("Cap", createGeom(
-                points,
-                np.tile([0.0, 1.0 if y0 < 0 else -1.0, 0.0], (4, 1)),
-                points[:, [0, 2]] / 4,
-                np.array([0, 1, 2, 0, 2, 3])
-            ))
-            cap.setTwoSided(True)
-            cap.setTexture(createRockTexture())
-            cap.reparentTo(self.cave)
-
-    # build the floor and ceiling of a generated cave
+    # build the floor and ceiling of the cave
     def createCave(self):
 
         xs, ys, floor, ceiling, depth = getHeights(self.caveName)

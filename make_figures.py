@@ -111,7 +111,7 @@ def drawLocalization():
     )
 
     cameraRows = readRows("camera")
-    cameraCaves = ["lunar_tube", "branches", "hazards", "loop"]
+    cameraCaves = ["long_tube", "branches", "hazards", "loop"]
 
     for axis, title, rows, caves in [
         (axes[0], "3D LiDAR", readRows("localization"), CAVE_NAMES),
@@ -201,7 +201,7 @@ def drawSensor():
 
         groups = [
             [
-                value * factor for cave in ["lunar_tube", "branches"]
+                value * factor for cave in ["long_tube", "branches"]
                 for value in getValues(rows, column, test, cave)
             ]
             for test, _ in tests
@@ -211,7 +211,9 @@ def drawSensor():
             ("#257de0", None, groups)
         ])
         axis.set_xlabel(label)
-        axis.set_xlim(left=0)
+
+        # a little space after 100, so the dots are not cut off
+        axis.set_xlim(0, 104 if factor == 100 else None)
 
     # inverted twice because both panels share this axis
     axes[0].set_ylim(len(tests) - 0.5, -0.5)
@@ -408,7 +410,7 @@ if __name__ == "__main__":
 
     for seed in [200, 201, 202]:
         drawMaps("localization", CAVE_NAMES, seed)
-        drawMaps("camera", ["lunar_tube", "branches", "hazards", "loop"], seed)
+        drawMaps("camera", ["long_tube", "branches", "hazards", "loop"], seed)
 
     writeSummary()
     print("Saved figures and summary.csv in", RESULTS)

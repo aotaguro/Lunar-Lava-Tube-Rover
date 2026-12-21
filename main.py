@@ -32,8 +32,8 @@ def getOptions():
 
     parser.add_argument(
         "--cave",
-        choices=["lunar_tube"] + list(CAVES),
-        default="lunar_tube"
+        choices=list(CAVES),
+        default="long_tube"
     )
     parser.add_argument(
         "--sensor",

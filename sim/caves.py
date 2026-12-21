@@ -11,7 +11,22 @@ MESH_STEP = 0.25
 # every passage is a center line of (x, y, width) points and the rover starts at (0, 0)
 # bumps: height of floor waves, rough: size of small surface detail
 # rocks: number of random rocks, hazards: planted on purpose and scored one by one
+# height: from floor to ceiling, slopes: (y, floor height) points joined by smooth ramps
 CAVES = {
+
+    # long winding tube, the three ramps get steeper: about 11, 16 and 20 degrees
+    "long_tube": {
+        "bumps": 0.4, "rough": 0.12, "rocks": 16, "height": 8.0,
+        "slopes": [
+            (14, 0), (44, -4.0), (52, -4.0), (76, 0.6), (84, 0.6), (110, -5.7)
+        ],
+        "passages": [
+            [
+                (0, 0, 16), (-10, 30, 18), (-34, 50, 14),
+                (-40, 78, 17), (-18, 102, 15), (-14, 135, 18)
+            ]
+        ]
+    },
 
     # one straight passage with rough walls
     "straight": {
@@ -108,9 +123,7 @@ for passageWidth in [1.6, 2.0, 2.4, 2.8, 3.2, 3.6, 4.0, 4.4]:
     }
 
 
-CAVE_NAMES = ["lunar_tube"] + [
-    name for name in CAVES if not name.startswith("gap_")
-]
+CAVE_NAMES = [name for name in CAVES if not name.startswith("gap_")]
 
 
 # smooth random surface between -1 and 1, the same seed gives the same surface
@@ -197,6 +210,19 @@ def getDepth(cave, x, y):
     return depth
 
 
+# floor height of the long ramps, flat before the first and after the last point
+def getRamps(slopes, y):
+
+    height = np.full(y.shape, float(slopes[0][1]))
+
+    for (y0, height0), (y1, height1) in zip(slopes, slopes[1:]):
+
+        part = np.clip((y - y0) / (y1 - y0), 0, 1)
+        height += (height1 - height0) * part * part * (3 - 2 * part)
+
+    return height
+
+
 # make the floor and ceiling heights of one cave
 def getHeights(name):
 
@@ -224,12 +250,15 @@ def getHeights(name):
         cave["rough"] * 0.5 * getNoise(x, y, 1.3, 2)
     )
 
+    if "slopes" in cave:
+        floor = floor + getRamps(cave["slopes"], y)
+
     # the ceiling comes down quickly near the walls and touches the floor there
     wall = 0.6 if cave.get("sharpWalls") else 2.5
     side = np.clip(depth / wall, 0, 1)
 
     ceiling = floor + (1 - (1 - side) ** 3) * (
-        5.0 + cave["rough"] * (
+        cave.get("height", 5.0) + cave["rough"] * (
             5 * getNoise(x, y, 6, 3) +
             2 * getNoise(x, y, 1.7, 4)
         )

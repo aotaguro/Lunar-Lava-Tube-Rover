@@ -237,9 +237,6 @@ class GroundTruth:
     # check every planted hazard by itself
     def scoreHazards(self, ground):
 
-        if self.world.caveName == "lunar_tube":
-            return []
-
         scores = []
 
         # a mark one cell away still stops the rover in time

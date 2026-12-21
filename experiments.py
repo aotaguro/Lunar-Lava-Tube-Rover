@@ -47,7 +47,7 @@ def getRuns(part):
     # change one part of the lidar at a time
     elif part == "sensor":
 
-        for cave in ["lunar_tube", "branches"]:
+        for cave in ["long_tube", "branches"]:
             for name, changes in [
                 ("view_180", {"fieldOfView": 180.0}),
                 ("view_80", {"fieldOfView": 80.0}),
@@ -61,7 +61,7 @@ def getRuns(part):
     # which frontier to visit first, "depth" is already in localization
     elif part == "frontier":
 
-        for cave in ["lunar_tube", "branches", "dead_ends"]:
+        for cave in ["long_tube", "branches", "dead_ends"]:
             for rule in ["nearest", "deepest"]:
                 runs.append((rule, cave, {"frontierRule": rule}))
 
@@ -71,7 +71,7 @@ def getRuns(part):
         normal = Settings()
 
         # one value at a time, in a big cave and in one with tight places
-        for cave in ["lunar_tube", "narrow"]:
+        for cave in ["long_tube", "narrow"]:
             for name, changes in [
                 ("normal", {}),
                 ("cell_0.35", {"cellSize": 0.35}),
@@ -89,7 +89,7 @@ def getRuns(part):
 
         for factor in [0.5, 2, 4]:
 
-            runs.append((f"odometry_error_x{factor}", "lunar_tube", {
+            runs.append((f"odometry_error_x{factor}", "long_tube", {
                 name: getattr(normal, name) * factor
                 for name in [
                     "encoderScaleError", "encoderNoise", "slipMean",
@@ -99,7 +99,7 @@ def getRuns(part):
             }))
 
         for slope in [15.0, 20.0]:
-            runs.append((f"max_slope_{slope:.0f}", "lunar_tube", {
+            runs.append((f"max_slope_{slope:.0f}", "long_tube", {
                 "maxSlope": slope
             }))
 
@@ -132,7 +132,7 @@ def getRuns(part):
     # only pictures, no lidar
     elif part == "camera":
 
-        for cave in ["lunar_tube", "branches", "hazards", "loop"]:
+        for cave in ["long_tube", "branches", "hazards", "loop"]:
             for mode in ["slam", "odometry"]:
                 runs.append((mode, cave, {
                     "poseMode": mode,
@@ -281,6 +281,34 @@ def runMission(job):
     return row, navigator.map.getGround(WIDE), truth.ground["wide"]
 
 
+# saved missions of the other caves, used when only one cave is run again
+def readOtherCaves(part, cave, wanted):
+
+    path = os.path.join(RESULTS, f"runs_{part}.csv")
+
+    with open(path, encoding="utf-8", newline="") as file:
+        rows = [
+            row for row in csv.DictReader(file)
+            if row["cave"] in wanted and row["cave"] != cave
+        ]
+
+    for row in rows:
+        row["seed"] = int(row["seed"])
+
+    path = os.path.join(RESULTS, f"maps_{part}.npz")
+    maps = {}
+
+    if os.path.exists(path):
+        with np.load(path) as saved:
+            maps = {
+                name: saved[name] for name in saved.files
+                if name.split(":")[1] in wanted
+                and name.split(":")[1] != cave
+            }
+
+    return rows, maps
+
+
 def main():
 
     parser = argparse.ArgumentParser(
@@ -291,11 +319,26 @@ def main():
         "failures", "legs", "camera"
     ])
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument(
+        "--cave",
+        choices=list(CAVES),
+        help="only run this cave and keep the saved missions of the others"
+    )
 
     options = parser.parse_args()
-    jobs = getRuns(options.part)
+    allJobs = getRuns(options.part)
+    jobs = [job for job in allJobs if options.cave in (None, job[2])]
     rows = []
     maps = {}
+
+    if not jobs:
+        parser.error("this part does not use that cave")
+
+    # read first, so a missing file is noticed before hours of driving
+    if options.cave:
+        others, maps = readOtherCaves(
+            options.part, options.cave, {job[2] for job in allJobs}
+        )
 
     with Pool(options.workers) as pool:
 
@@ -315,10 +358,13 @@ def main():
                 flush=True
             )
 
+    if options.cave:
+        rows += others
+
     # workers finish in any order, so sort before saving
     order = {
         (name, cave, seed): number
-        for number, (_, name, cave, _, seed) in enumerate(jobs)
+        for number, (_, name, cave, _, seed) in enumerate(allJobs)
     }
     rows.sort(key=lambda row: order[row["test"], row["cave"], row["seed"]])
 

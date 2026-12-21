@@ -46,7 +46,7 @@ class CaveTest(unittest.TestCase):
 
         random = np.random.default_rng(1)
 
-        for name in ["lunar_tube"] + list(CAVES):
+        for name in CAVES:
 
             world = HAZARD_CAVE if name == "hazards" else World(name)
             floor, _ = world.getFloorAndCeiling(0, 0)
@@ -63,7 +63,7 @@ class RoverTest(unittest.TestCase):
     # the rover has to stand on the ground and tilt with it
     def testFollowsGround(self):
 
-        world = World("lunar_tube")
+        world = World("long_tube")
         rover = Rover(world, Settings())
         tilts = []
 
