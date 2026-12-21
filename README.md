@@ -1,63 +1,103 @@
 # Lunar Lava Tube Rover
 
-A kinematic 2D simulation of a rover that explores an unknown cave. The rover
-estimates its own position from noisy wheel, gyro and range readings, builds an
-occupancy grid, picks frontiers and plans paths with A*.
+A 3D simulation of a legged rover that explores an unknown cave by itself. It drives on the
+real cave floor, scans in 3D, builds a 3D map, marks safe ground and hazards, and works out its
+own position (SLAM) from noisy sensors.
+
+![Rover in the lava tube with its 3D map](results/screenshots/lidar_lunar_tube.png)
 
 ## Running it
 
 ```
 pip install -r requirements.txt
-python main.py                              # lava tube with SLAM
-python main.py --cave branches --pose odometry --seed 3
+python main.py                                    # lava tube with 3D LiDAR
+python main.py --sensor camera --cave branches    # stereo camera only, no LiDAR
+python main.py --cave hazards --seed 3 --speed 4
 ```
 
-Press **L** for the omnidirectional sensor and **V** for the forward facing one.
+| Key | Action |
+|---|---|
+| L / V | restart with LiDAR / with the camera |
+| C | next cave |
+| space, up, down | pause, faster, slower |
+| R | restart |
+| drag, scroll | turn and zoom the map |
 
-Caves: `lunar_tube`, `straight`, `branches`, `dead_ends`, `narrow`, `lookalike`.
-Position modes: `scan_matching`, `odometry`, `perfect`.
+Caves: `lunar_tube`, `straight`, `branches`, `dead_ends`, `loop`, `lookalike`, `narrow`, `hazards`,
+and `gap_1.6` to `gap_4.4` for the leg test. `--pose` can be `slam`, `slam_no_loops`, `odometry` or
+`perfect`. `--screenshot FILE --at 130` saves a picture without opening a window.
+
+## Where things are
+
+| File | What it does |
+|---|---|
+| `main.py` | starts the window |
+| `experiments.py` | runs the missions for the paper |
+| `make_figures.py` | draws the figures and `summary.csv` |
+| `sim/settings.py` | every number that can be changed, and the two leg stances |
+| `sim/caves.py`, `sim/world.py` | cave shapes, and the true cave used to make sensor readings |
+| `sim/rover.py` | true rover motion on the ground, wheel and IMU readings with errors |
+| `sim/sensors.py` | 3D LiDAR and rendered stereo camera |
+| `sim/slam.py` | scan matching, pose graph and loop closure |
+| `sim/visual_slam.py` | position from picture corners |
+| `sim/mapping.py` | voxel map and safe / hazard ground map |
+| `sim/planning.py` | frontiers, A* with rover heading, path following |
+| `sim/navigator.py` | all decisions the rover makes |
+| `sim/simulation.py` | one time step, and one full mission |
+| `sim/scoring.py` | compares the rover's map with the true cave |
+| `sim/view.py`, `sim/drawing.py` | the window |
+
+`navigator.py` never gets the true position or the true cave. Those are only used to make
+sensor readings, to hold the rover up, to score a run, and to draw the window. The `perfect`
+pose mode is a reference and does use the true position.
+
+## How one step works
+
+1. The rover moves on the cave floor. Wheels slip, and more when driving uphill.
+2. Noisy encoder, gyro and tilt readings predict the new position.
+3. Twice per second the LiDAR or the camera makes a scan.
+4. The scan is matched with the map so far, which corrects all six parts of the pose.
+5. When the rover comes back to an old place, the pose graph spreads the drift over the path.
+6. The scan is added to the voxel map. Every ground cell becomes unknown, safe or a hazard.
+7. The rover picks a frontier and plans a path that only uses safe cells. It pulls its legs in
+   if the wide stance does not fit. Paths start on one of 8 headings, so the rover first checks
+   that it can turn onto the path. In a tight spot it searches for a few short moves to more
+   open ground. It stops when no frontier is left within 8 m of ground it can reach, after
+   checking nearby hazards again twice. If it touches something 10 times, or is stopped 60
+   times over at least two minutes, without driving 1 m freely, it ends the mission as "stuck"
+   and waits for help.
 
 ## Repeating the results
 
 ```
-python -m unittest test_simulation
-python test_astar.py
-python experiments.py all          # or: localization, sensor, frontier, sensitivity, failures
+python -m unittest discover tests
+python experiments.py localization --workers 8
+python experiments.py camera --workers 6
 python make_figures.py
 ```
 
-Results go to `results/`. `*_runs.csv` has one row per run and `*_summary.csv`
-has means and standard deviations. Reported runs use seeds 100 to 109. Seeds
-1000 to 1011 were only used to tune the scan matcher.
-
-## How one step works
-
-1. `rover.py` moves the true rover, with wheel slip from `odometry.py`.
-2. `odometry.py` gives noisy wheel and gyro readings, which predict the new pose.
-3. Every 0.2 s `range_sensor.py` makes a noisy scan of the true cave.
-4. `scan_matcher.py` matches the scan to the walls seen before and corrects the pose.
-5. `occupancy_grid.py` adds the scan to the map from the estimated pose.
-6. `frontier.py`, `frontier_planner.py` and `astar.py` choose a target and path.
-7. `path_follower.py` only drives where every cell under the rover was seen free.
-
-`navigator.py` holds everything the rover knows. The true pose and the cave mesh
-are only used to make sensor readings, to stop the body at walls, and by
-`ground_truth.py` and `metrics.py` to score runs. The one exception is the
-`perfect` mode, which is a reference run.
+The other parts are `sensor`, `frontier`, `sensitivity`, `failures` and `legs`. Each one writes
+`results/runs_<part>.csv` with one row for every mission. Reported missions use seeds 200 to 209,
+which were run once after the code was finished. Earlier versions were tuned and debugged with other
+seeds. `localization`, `sensor`, `frontier` and `camera` use three start points in every cave, and
+the other parts always start at the same place. `maps_<part>.npz` holds the final maps. The camera
+needs a graphics card, and pictures can differ slightly between computers.
 
 ## Limits
 
-- 2D at one height: low rocks, overhangs, slopes and drop-offs are not detected.
-- Kinematic: no wheel forces or traction. Slip is a random reduction in distance.
-  In `lunar_tube` the rover moves on a flat plane above the uneven cave floor.
-- The forward facing sensor is an ideal range sensor. No images are rendered, so it
-  says nothing about visual SLAM or darkness.
-- There is no loop closure, so drift is reduced but never removed.
-- Sensor and odometry error sizes in `settings.py` are assumed, not from a datasheet.
-- 1 unit is 1 m. The caves are far smaller than real lunar lava tubes.
+- **Kinematic:** the rover follows the ground and tilts, but wheel forces, dust and sinking are
+  not simulated. Wheel slip is a random loss of distance.
+- **Leg motion:** changing the stance takes no time or energy and joint strength is not checked.
+- **Sensor errors** in `settings.py` are assumed values, not from a datasheet.
+- **Camera:** pictures are rendered with headlights, noise and automatic exposure. There is no
+  motion blur, lens dirt or dust. The spot where the rover lands is assumed to be safe, because
+  the camera cannot see the ground right beside the rover, so it can drive itself in between
+  rocks it has not seen. Camera missions are limited to 900 s instead of 1500 s because
+  rendering is slow, so many of them end "out of time".
+- **Caves** are much smaller than real lunar lava tubes. 1 unit is 1 m.
 
 ## Cave model
 
 `assets/lunarTube.glb` was customized from a model whose original page was removed.
-**Source, author and license still need to be added here.** The other caves are
-generated by `caves.py` and need no files.
+**Source, author and license still need to be added here.** The other caves are made by
+`sim/caves.py` and need no files.

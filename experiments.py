@@ -1,337 +1,344 @@
+import os
+
+# every worker uses one thread, because many runs happen at the same time
+# this has to be set before NumPy is loaded
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 import argparse
 import csv
 import math
-import os
-import random
-import statistics
+import time
+from functools import lru_cache
 from multiprocessing import Pool
 
-from panda3d.core import Filename, NodePath, PNMImage
-
-from caves import CAVE_NAMES
-from ground_truth import GroundTruth
-from metrics import scoreMap
-from settings import FORWARD_SENSOR, Settings
-from simulation import Simulation
-from world import World
-
-
-RESULTS = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "results"
-)
-
-# reported runs start at seed 100, the seeds used for tuning were 1000 to 1005
-FIRST_SEED = 100
-
-ALL_STARTS = [0, 1, 2]
-
-
-# every experiment is: (caves, start points, {run name: changed settings})
-# each run name only changes the settings that are listed
-EXPERIMENTS = {
-
-    # SLAM against the two reference runs
-    "localization": (CAVE_NAMES, ALL_STARTS, {
-        "perfect": {"poseMode": "perfect"},
-        "scan_matching": {},
-        "odometry": {"poseMode": "odometry"}
-    }),
-
-    # change one sensor setting at a time
-    "sensor": (CAVE_NAMES, ALL_STARTS, {
-        "omnidirectional": {},
-        "only_range_18": {"maxDistance": 18.0},
-        "only_45_rays": {"numRays": 45},
-        "only_view_80": {"fieldOfView": 80.0},
-        "forward_all_three": FORWARD_SENSOR
-    }),
-
-    # frontier rules, perfect pose so only the rule is compared
-    "frontier": (CAVE_NAMES, ALL_STARTS, {
-        "depth": {"poseMode": "perfect"},
-        "nearest": {"poseMode": "perfect", "frontierRule": "nearest"},
-        "deepest": {"poseMode": "perfect", "frontierRule": "deepest"}
-    }),
-
-    # sensitivity check around the default settings
-    "sensitivity": (CAVE_NAMES, [0], {
-        "default": {},
-        "cell_0.25": {"cellSize": 0.25},
-        "cell_1.0": {"cellSize": 1.0},
-        "clearance_0.0": {"clearance": 0.0},
-        "clearance_0.5": {"clearance": 0.5},
-        "clearance_1.0": {"clearance": 1.0},
-        "range_12": {"maxDistance": 12.0},
-        "range_40": {"maxDistance": 40.0},
-        "rays_36": {"numRays": 36},
-        "rays_144": {"numRays": 144},
-        "speed_0.5": {"speed": 0.5, "timeLimit": 3600.0},
-        "speed_1.0": {"speed": 1.0, "timeLimit": 1800.0},
-        "speed_4.0": {"speed": 4.0}
-    }),
-
-    # two failure cases from the failure table
-    "failures": (["lunar_tube", "branches"], [0], {
-        "normal": {},
-        "lidar_lost_no_backup": {"lidarOutage": (20, 9999), "timeLimit": 300.0},
-        "lidar_lost_with_backup": {
-            "lidarOutage": (20, 9999),
-            "useBackupSensor": True
-        },
-        "lidar_lost_10_seconds": {"lidarOutage": (20, 10)},
-        "slip_scan_matching": {"slipEvent": (20, 10)},
-        "slip_odometry": {"slipEvent": (20, 10), "poseMode": "odometry"}
-    })
-}
-
-
-# caves are slow to build, so every worker keeps the ones it already made
-worlds = {}
-truths = {}
-
-
-def getWorld(cave):
-
-    if cave not in worlds:
-        worlds[cave] = World(NodePath("render"), cave)
-
-    return worlds[cave]
-
-
-def getTruth(cave, settings):
-
-    key = (cave, settings.cellSize)
-
-    if key not in truths:
-        truths[key] = GroundTruth(getWorld(cave), settings)
-
-    return truths[key]
-
-
-# do one run and return one row of results
-def runOne(job):
-
-    experiment, name, changes, cave, start, seed, saveExtra = job
-
-    settings = Settings(**changes)
-    world = getWorld(cave)
-    truth = getTruth(cave, settings)
-
-    # start points come from the default settings,
-    # so every run name starts in the same places
-    defaults = Settings()
-    x, y = getTruth(cave, defaults).getStartPoint(start, defaults)
-    heading = random.Random(seed).uniform(-math.pi, math.pi)
-
-    simulation = Simulation(world, settings, seed, (x, y, heading))
-    simulation.run()
-
-    rover = simulation.active
-    errors = [row[2] for row in simulation.trace]
-
-    row = {
-        "experiment": experiment,
-        "run": name,
-        "cave": cave,
-        "start": start,
-        "seed": seed,
-
-        # the rover itself decided that nothing was left to explore
-        "finished": int(rover.finished),
-
-        "time_s": simulation.time,
-        "distance_m": simulation.rover.distanceDriven,
-        "collisions": simulation.collisions,
-        "recovery_steps": rover.pathFollower.recoveryMoves,
-        "mean_position_error_m": sum(errors) / len(errors),
-        "max_position_error_m": max(errors),
-        "final_position_error_m": errors[-1],
-        "final_heading_error_deg": simulation.trace[-1][3]
-    }
-
-    row.update(scoreMap(rover.map, truth))
-
-    # finished and also mapped nearly everything that could be reached
-    row["complete"] = int(rover.finished and row["percent_mapped"] >= 95)
-
-    row["events"] = "; ".join(
-        str(round(time, 1)) + "s " + text
-        for time, text in rover.events
-    )
-
-    if saveExtra:
-        saveMaps(rover.map, truth, "_".join([experiment, name, cave]))
-
-    trace = [
-        [experiment, name, cave, start, seed] + list(point)
-        for point in simulation.trace[::5]
-    ] if experiment in ("localization", "failures") else []
-
-    simulation.rover.getModel().removeNode()
-
-    return row, trace
-
-
-# picture with the rover's map on the left and the true map on the right
-# both halves have the same scale and grid size
-def saveMaps(gridMap, truth, name):
-
-    width = gridMap.width
-    height = gridMap.height
-
-    image = PNMImage(width * 2 + 4, height)
-    image.fill(1, 1, 1)
-
-    for y in range(height):
-
-        for x in range(width):
-
-            cell = gridMap.getGrid()[y][x]
-            shade = {-1: 0.6, 0: 0.95, 1: 0.0}[cell]
-            image.setXel(x, height - 1 - y, shade, shade, shade)
-
-            shade = 0.6
-
-            if (x, y) in truth.walls:
-                shade = 0.0
-            elif (x, y) in truth.free:
-                shade = 0.95
-
-            image.setXel(
-                x + width + 4,
-                height - 1 - y,
-                shade,
-                shade,
-                shade
-            )
-
-    path = os.path.join(RESULTS, "maps", name + ".png")
-    image.write(Filename.fromOsSpecific(path))
-
-
-def writeRows(name, header, rows):
-
-    path = os.path.join(RESULTS, name)
-
-    with open(path, "w", newline="", encoding="utf-8") as file:
-
-        writer = csv.writer(file)
-        writer.writerow(header)
-        writer.writerows(rows)
-
-
-# average and standard deviation for every run name and cave
-def summarize(rows):
-
-    groups = {}
-
-    for row in rows:
-        for cave in (row["cave"], "all"):
-            groups.setdefault((row["run"], cave), []).append(row)
-
-    skip = {"experiment", "run", "cave", "start", "seed", "events"}
-    names = [name for name in rows[0] if name not in skip]
-
-    header = ["run", "cave", "runs"]
-
-    for name in names:
-        header += [name + "_mean", name + "_sd"]
-
-    table = []
-
-    for (run, cave), group in groups.items():
-
-        line = [run, cave, len(group)]
-
-        for name in names:
-
-            values = [row[name] for row in group]
-
-            line += [
-                round(statistics.mean(values), 4),
-                round(statistics.stdev(values), 4) if len(values) > 1 else 0
-            ]
-
-        table.append(line)
-
-    return header, table
-
-
-def runExperiment(experiment, seeds, workers):
-
-    caves, starts, runs = EXPERIMENTS[experiment]
-
-    jobs = [
-        (
-            experiment, name, changes, cave, start, seed,
-            start == starts[0] and seed == FIRST_SEED
-        )
-        for cave in caves
-        for name, changes in runs.items()
-        for start in starts
-        for seed in range(FIRST_SEED, FIRST_SEED + seeds)
+import cv2
+import numpy as np
+
+from sim.caves import CAVE_NAMES, CAVES
+from sim.mapping import SAFE
+from sim.scoring import GroundTruth
+from sim.settings import WIDE, Settings
+from sim.simulation import Simulation
+from sim.world import World
+
+
+# seeds used for the paper, the code was only tuned with other seeds
+SEEDS = range(200, 210)
+
+# these parts use three start points in every cave, the others always start at
+# the same place because they measure how far the rover gets
+MANY_STARTS = ["localization", "sensor", "frontier", "camera"]
+
+RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
+
+
+# every part is a list of (name of the test, cave, changed settings)
+def getRuns(part):
+
+    runs = []
+
+    # how well each way of finding the position works
+    if part == "localization":
+
+        for cave in CAVE_NAMES:
+            for mode in ["slam", "slam_no_loops", "odometry", "perfect"]:
+                runs.append((mode, cave, {"poseMode": mode}))
+
+    # change one part of the lidar at a time
+    elif part == "sensor":
+
+        for cave in ["lunar_tube", "branches"]:
+            for name, changes in [
+                ("view_180", {"fieldOfView": 180.0}),
+                ("view_80", {"fieldOfView": 80.0}),
+                ("beams_8", {"beams": 8}),
+                ("beams_32", {"beams": 32}),
+                ("range_10", {"maxRange": 10.0}),
+                ("noise_10cm", {"rangeNoise": 0.10})
+            ]:
+                runs.append((name, cave, changes))
+
+    # which frontier to visit first, "depth" is already in localization
+    elif part == "frontier":
+
+        for cave in ["lunar_tube", "branches", "dead_ends"]:
+            for rule in ["nearest", "deepest"]:
+                runs.append((rule, cave, {"frontierRule": rule}))
+
+    # how much the results depend on values that had to be assumed
+    elif part == "sensitivity":
+
+        normal = Settings()
+
+        # one value at a time, in a big cave and in one with tight places
+        for cave in ["lunar_tube", "narrow"]:
+            for name, changes in [
+                ("normal", {}),
+                ("cell_0.35", {"cellSize": 0.35}),
+                ("cell_0.75", {"cellSize": 0.75}),
+                ("clearance_0.1", {"clearance": 0.1}),
+                ("clearance_0.5", {"clearance": 0.5}),
+                ("range_15", {"maxRange": 15.0}),
+                ("range_40", {"maxRange": 40.0}),
+                ("rays_90", {"raysPerBeam": 90}),
+                ("rays_360", {"raysPerBeam": 360}),
+                ("speed_0.5", {"speed": 0.5}),
+                ("speed_2", {"speed": 2.0})
+            ]:
+                runs.append((name, cave, changes))
+
+        for factor in [0.5, 2, 4]:
+
+            runs.append((f"odometry_error_x{factor}", "lunar_tube", {
+                name: getattr(normal, name) * factor
+                for name in [
+                    "encoderScaleError", "encoderNoise", "slipMean",
+                    "slipNoise", "gyroBias", "gyroNoise",
+                    "tiltBias", "tiltNoise"
+                ]
+            }))
+
+        for slope in [15.0, 20.0]:
+            runs.append((f"max_slope_{slope:.0f}", "lunar_tube", {
+                "maxSlope": slope
+            }))
+
+    # things that break on purpose
+    elif part == "failures":
+
+        outage = {"lidarOutage": (60.0, 1e9)}
+
+        runs += [
+            ("lidar_lost", "branches", outage),
+            ("lidar_lost_60s", "branches", {"lidarOutage": (60.0, 60.0)}),
+            ("wheel_slip_60", "branches", {"slipEvent": (40.0, 40.0)})
+        ]
+
+    # passages of different widths with and without moving legs
+    elif part == "legs":
+
+        for cave in CAVES:
+
+            if not cave.startswith("gap_"):
+                continue
+
+            for canChange in [True, False]:
+                runs.append((
+                    "legs" if canChange else "fixed_width",
+                    cave,
+                    {"canChangeStance": canChange}
+                ))
+
+    # only pictures, no lidar
+    elif part == "camera":
+
+        for cave in ["lunar_tube", "branches", "hazards", "loop"]:
+            for mode in ["slam", "odometry"]:
+                runs.append((mode, cave, {
+                    "poseMode": mode,
+                    "sensor": "camera"
+                }))
+
+        for light in [0.3, 0.1, 0.0]:
+            runs.append((f"headlights_{light}", "branches", {
+                "sensor": "camera",
+                "headlights": light
+            }))
+
+        # the camera takes over when the lidar breaks
+        runs.append(("lidar_lost_backup_camera", "branches", {
+            "lidarOutage": (60.0, 1e9)
+        }))
+
+    # pictures take long to compute, so camera missions are shorter
+    if part == "camera":
+        for _, _, changes in runs:
+            changes["timeLimit"] = 900.0
+
+    return [
+        (part, name, cave, changes, seed)
+        for name, cave, changes in runs
+        for seed in SEEDS
     ]
 
-    with Pool(workers) as pool:
-        results = pool.map(runOne, jobs, chunksize=2)
 
-    rows = [row for row, _ in results]
-    traces = [point for _, trace in results for point in trace]
+# caves do not change, so every worker builds each one only once
+@lru_cache(maxsize=4)
+def getWorld(cave):
 
-    writeRows(
-        experiment + "_runs.csv",
-        rows[0].keys(),
-        [row.values() for row in rows]
-    )
+    return World(cave)
 
-    header, table = summarize(rows)
-    writeRows(experiment + "_summary.csv", header, table)
 
-    if traces:
+@lru_cache(maxsize=8)
+def getTruth(cave, cellSize, maxSlope, canChangeStance):
 
-        writeRows(
-            experiment + "_traces.csv",
-            [
-                "experiment", "run", "cave", "start", "seed", "time_s",
-                "distance_m", "position_error_m", "heading_error_deg"
-            ],
-            [
-                [
-                    round(value, 4) if isinstance(value, float) else value
-                    for value in point
-                ]
-                for point in traces
-            ]
+    return GroundTruth(getWorld(cave), Settings(
+        cellSize=cellSize,
+        maxSlope=maxSlope,
+        canChangeStance=canChangeStance
+    ))
+
+
+@lru_cache(maxsize=8)
+def getStarts(cave):
+
+    return getTruth(cave, 0.5, 25.0, True).getStarts()
+
+
+# one full mission, returns one row for the results file and the final map
+def runMission(job):
+
+    part, name, cave, changes, seed = job
+    cv2.setNumThreads(1)
+    started = time.time()
+
+    settings = Settings(**changes)
+
+    # the same seed always gets the same start, so tests stay comparable
+    start = getStarts(cave)[seed % 3 if part in MANY_STARTS else 0]
+    simulation = Simulation(getWorld(cave), settings, seed, start)
+    navigator, rover = simulation.navigator, simulation.rover
+
+    if name == "lidar_lost_backup_camera":
+        simulation.addBackupCamera()
+
+    # safe ground in the map over time, and how far the rover got
+    area = []
+    scans = 0
+    farthest = 0.0
+
+    while not simulation.isDone():
+
+        simulation.step()
+        farthest = max(
+            farthest,
+            math.hypot(rover.x - start[0], rover.y - start[1])
         )
 
-    print(experiment, "finished,", len(rows), "runs")
+        if simulation.scanNumber != scans:
+            scans = simulation.scanNumber
+            area.append((
+                simulation.time,
+                int((navigator.ground == SAFE).sum())
+            ))
+
+    trace = np.array(simulation.trace)
+    truth = getTruth(
+        cave,
+        settings.cellSize,
+        settings.maxSlope,
+        settings.canChangeStance
+    )
+    truth.setStart(start[:2])
+    scores = truth.score(navigator)
+    hazards = scores.pop("hazards")
+
+    # time until 90 percent of the final map was there
+    most = max(cells for _, cells in area)
+    time90 = next(when for when, cells in area if cells >= 0.9 * most)
+
+    if simulation.camera is not None:
+        simulation.camera.close()
+
+    row = {
+        "part": part,
+        "test": name,
+        "cave": cave,
+        "seed": seed,
+        "start": seed % 3 if part in MANY_STARTS else 0,
+        "ended": (
+            rover.lost or
+            (navigator.events[-1][1] if navigator.finished else "") or
+            ("stopped" if navigator.stopped else "out of time")
+        ),
+        "time": round(simulation.time, 1),
+        "time90": round(time90, 1),
+        "distance": round(rover.distanceDriven, 2),
+        "farthest": round(farthest, 2),
+        "collisions": rover.collisions,
+        "edge_stops": rover.edgeStops,
+        "error_mean": round(trace[:, 2].mean(), 4),
+        "error_rmse": round(math.sqrt((trace[:, 2] ** 2).mean()), 4),
+        "error_max": round(trace[:, 2].max(), 4),
+        "error_end": round(trace[-1, 2], 4),
+        "height_error": round(trace[:, 3].mean(), 4),
+        "yaw_error": round(trace[:, 4].mean(), 3),
+        "tilt_error": round(trace[:, 5].mean(), 3),
+        "loops": navigator.estimator.loopsClosed,
+        "weak_share": round(navigator.weakScans / max(1, navigator.scans), 3),
+        **{key: round(value, 4) for key, value in scores.items()},
+        "hazard_found": ";".join(
+            f"{hazard['kind']}:{hazard['seen']:.2f}:"
+            f"{hazard['found']:.2f}:{hazard['missed']:.2f}"
+            for hazard in hazards
+        ),
+        "events": ";".join(
+            f"{when:.0f} {text}" for when, text in navigator.events
+        ),
+        "seconds": round(time.time() - started, 1)
+    }
+
+    return row, navigator.map.getGround(WIDE), truth.ground["wide"]
+
+
+def main():
+
+    parser = argparse.ArgumentParser(
+        description="Run the experiments and save one row for each mission"
+    )
+    parser.add_argument("part", choices=[
+        "localization", "sensor", "frontier", "sensitivity",
+        "failures", "legs", "camera"
+    ])
+    parser.add_argument("--workers", type=int, default=8)
+
+    options = parser.parse_args()
+    jobs = getRuns(options.part)
+    rows = []
+    maps = {}
+
+    with Pool(options.workers) as pool:
+
+        for row, ground, truth in pool.imap_unordered(runMission, jobs):
+
+            rows.append(row)
+
+            # final maps, to draw them beside the true map
+            if options.part in ("localization", "camera"):
+                name = f"{row['test']}:{row['cave']}:{row['seed']}"
+                maps[name] = ground
+                maps[f"truth:{row['cave']}"] = truth
+
+            print(
+                len(rows), "/", len(jobs),
+                row["test"], row["cave"], row["seed"], row["ended"],
+                flush=True
+            )
+
+    # workers finish in any order, so sort before saving
+    order = {
+        (name, cave, seed): number
+        for number, (_, name, cave, _, seed) in enumerate(jobs)
+    }
+    rows.sort(key=lambda row: order[row["test"], row["cave"], row["seed"]])
+
+    os.makedirs(RESULTS, exist_ok=True)
+    path = os.path.join(RESULTS, f"runs_{options.part}.csv")
+
+    with open(path, "w", newline="") as file:
+
+        writer = csv.DictWriter(file, rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+
+    if maps:
+        np.savez_compressed(
+            os.path.join(RESULTS, f"maps_{options.part}.npz"),
+            **maps
+        )
+
+    print("Saved", path)
 
 
 if __name__ == "__main__":
-
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        "experiment",
-        choices=list(EXPERIMENTS) + ["all"]
-    )
-    parser.add_argument("--seeds", type=int, default=10)
-    parser.add_argument(
-        "--workers",
-        type=int,
-        default=max(1, (os.cpu_count() or 2) // 2)
-    )
-
-    arguments = parser.parse_args()
-
-    os.makedirs(os.path.join(RESULTS, "maps"), exist_ok=True)
-
-    names = (
-        list(EXPERIMENTS)
-        if arguments.experiment == "all"
-        else [arguments.experiment]
-    )
-
-    for name in names:
-        runExperiment(name, arguments.seeds, arguments.workers)
+    main()

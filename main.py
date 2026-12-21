@@ -1,287 +1,120 @@
 import argparse
-import math
 
-from direct.gui.OnscreenText import OnscreenText
-from direct.showbase.ShowBase import ShowBase
-from direct.task import Task
-from panda3d.core import (
-    AmbientLight,
-    DirectionalLight,
-    LineSegs,
-    NodePath,
-    TextNode,
-    Vec4
-)
+from panda3d.core import Filename, loadPrcFileData
 
-from caves import CAVE_NAMES
-from map_view import MapView
-from settings import Settings
-from simulation import Simulation
-from visual_map_view import VisualMapView
-from world import World
+from sim.caves import CAVE_NAMES, CAVES
+from sim.settings import Settings
+from sim.simulation import Simulation
+from sim.world import World
 
 
-class LavaTubeSim(ShowBase):
+# make one run with the chosen cave and sensor
+def createSimulation(options, window=None):
 
-    def __init__(self, caveName, poseMode, seed):
+    return Simulation(
+        World(options["cave"]),
+        Settings(
+            sensor=options["sensor"],
+            poseMode=options["pose"],
+            headlights=options["headlights"]
+        ),
+        options["seed"],
+        window=window
+    )
 
-        ShowBase.__init__(self)
 
-        # create world
-        self.world = World(
-            self.render,
-            caveName
-        )
+# read options from the command line, everything has a default
+def getOptions():
 
-        # the generated caves have no floor, so keep the background dark
-        self.setBackgroundColor(0.12, 0.11, 0.1)
+    parser = argparse.ArgumentParser(
+        description="Lunar lava tube rover with 3D SLAM"
+    )
 
-        # camera position
-        self.disableMouse()
-        self.camera.setPos(0, -30, 5)
-        self.camera.lookAt(0, 0, 0)
+    parser.add_argument(
+        "--cave",
+        choices=["lunar_tube"] + list(CAVES),
+        default="lunar_tube"
+    )
+    parser.add_argument(
+        "--sensor",
+        choices=["lidar", "camera"],
+        default="lidar"
+    )
+    parser.add_argument(
+        "--pose",
+        choices=["slam", "slam_no_loops", "odometry", "perfect"],
+        default="slam"
+    )
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--speed", type=float, default=2.0)
+    parser.add_argument(
+        "--headlights",
+        type=float,
+        default=1.0,
+        help="1 is full brightness and 0 is off, only the camera needs them"
+    )
+    parser.add_argument(
+        "--screenshot",
+        metavar="FILE",
+        help="save one picture without opening a window"
+    )
+    parser.add_argument(
+        "--at",
+        type=float,
+        default=120.0,
+        help="mission time of the screenshot in seconds"
+    )
 
-        # lighting
-        ambient = AmbientLight("ambient")
-        ambient.setColor(Vec4(0.6, 0.6, 0.6, 1))
+    options = vars(parser.parse_args())
+    options["caves"] = CAVE_NAMES
 
-        ambientNP = self.render.attachNewNode(ambient)
-        self.render.setLight(ambientNP)
+    return options
 
-        sun = DirectionalLight("sun")
-        sun.setColor(Vec4(1, 1, 1, 1))
 
-        sunNP = self.render.attachNewNode(sun)
-        sunNP.setHpr(-45, -45, 0)
-        self.render.setLight(sunNP)
+# drive to the chosen time, then save what the window would show
+def saveScreenshot(viewer, options):
 
-        # rover, sensors and navigation are all inside the simulation
-        # each sensor has its own map and its own pose estimate
-        self.simulation = Simulation(
-            self.world,
-            Settings(poseMode=poseMode),
-            seed=seed,
-            loader=self.loader,
-            withCamera=True
-        )
+    simulation = viewer.simulation
 
-        self.rover = self.simulation.rover
+    while simulation.time < options["at"] and not simulation.isDone():
+        simulation.step()
 
-        self.lidarNavigator, self.visualNavigator = self.simulation.navigators
+    # the first frames only move the view and the legs into place
+    for _ in range(3):
+        viewer.draw(5.0, full=True)
+        viewer.graphicsEngine.renderFrame()
 
-        self.lidarLines = self.render.attachNewNode("LiDAR")
-        self.cameraLines = self.render.attachNewNode("ForwardSensor")
+    viewer.win.saveScreenshot(
+        Filename.fromOsSpecific(options["screenshot"])
+    )
 
-        self.unusedTime = 0.0
-        self.lastStatusTime = -1
-        self.navigationMode = "lidar"
 
-        self.cameraDistance = 8
-        self.cameraHeight = 3.5
+def main():
 
-        # lidar slam map
-        self.mapView = MapView(
-            self.a2dTopRight,
-            self.lidarNavigator.map
-        )
+    options = getOptions()
 
-        # forward facing sensor map
-        self.visualMapView = VisualMapView(
-            self.a2dTopLeft,
-            self.visualNavigator.map
-        )
+    for line in [
+        "window-title Lunar Lava Tube Rover",
+        "win-size 1600 900",
+        "framebuffer-multisample 1",
+        "multisamples 4",
+        "audio-library-name null"
+    ]:
+        loadPrcFileData("", line)
 
-        self.modeText = OnscreenText(
-            text="NAVIGATION: LIDAR",
-            pos=(0, 0.9),
-            scale=0.05,
-            align=TextNode.ACenter,
-            fg=(1, 1, 1, 1),
-            mayChange=True
-        )
+    if options["screenshot"]:
+        loadPrcFileData("", "window-type offscreen")
 
-        self.controlText = OnscreenText(
-            text="L = LiDAR navigation   V = Forward sensor navigation",
-            pos=(0, 0.83),
-            scale=0.035,
-            align=TextNode.ACenter,
-            fg=(1, 1, 1, 1),
-            mayChange=False
-        )
+    # the window settings above must be loaded before this import
+    from sim.view import Viewer
 
-        self.accept(
-            "l",
-            self.setNavigationMode,
-            ["lidar"]
-        )
+    viewer = Viewer(createSimulation, options)
 
-        self.accept(
-            "v",
-            self.setNavigationMode,
-            ["visual"]
-        )
-
-        self.taskMgr.add(
-            self.update,
-            "Update"
-        )
-
-    # switch which map controls navigation
-    def setNavigationMode(self, mode):
-
-        if mode == self.navigationMode:
-            return
-
-        self.navigationMode = mode
-
-        self.simulation.active.clearTarget()
-
-        if mode == "visual":
-            self.simulation.active = self.visualNavigator
-            self.modeText.setText("NAVIGATION: FORWARD SENSOR")
-        else:
-            self.simulation.active = self.lidarNavigator
-            self.modeText.setText("NAVIGATION: LIDAR")
-
-        print(
-            "NAVIGATION MODE:",
-            mode.upper()
-        )
-
-    # draw lidar beams
-    def drawLidar(self):
-
-        self.lidarLines.removeNode()
-        self.lidarLines = self.render.attachNewNode("LiDAR")
-
-        if self.navigationMode == "lidar":
-            self.drawBeams(
-                self.simulation.lidar.beams,
-                self.lidarLines,
-                (0, 1, 0, 1)
-            )
-
-    # draw forward facing sensor beams
-    def drawCameraSensor(self):
-
-        self.cameraLines.removeNode()
-        self.cameraLines = self.render.attachNewNode("ForwardSensor")
-
-        # draw every second ray so the display stays clear
-        if self.navigationMode == "visual":
-            self.drawBeams(
-                self.simulation.camera.beams[::2],
-                self.cameraLines,
-                (1, 0.75, 0, 1)
-            )
-
-    def drawBeams(self, beams, parent, color):
-
-        lines = LineSegs()
-        lines.setThickness(2)
-        lines.setColor(*color)
-
-        for start, end in beams:
-            lines.moveTo(start)
-            lines.drawTo(end)
-
-        NodePath(lines.create()).reparentTo(parent)
-
-    # print map and position status twice per second
-    def printStatus(self):
-
-        currentTime = int(self.simulation.time * 2)
-
-        if currentTime == self.lastStatusTime:
-            return
-
-        self.lastStatusTime = currentTime
-
-        active = self.simulation.active
-
-        if self.simulation.trace:
-
-            print(
-                "Mode:",
-                self.navigationMode,
-                "Frontiers:",
-                len(active.frontiers),
-                "Position error:",
-                round(self.simulation.trace[-1][2], 2),
-                "Collisions:",
-                self.simulation.collisions,
-                "Finished:",
-                active.finished
-            )
-
-    # update simulation
-    def update(self, task):
-
-        # the simulation always uses the same time step,
-        # so the frame rate does not change the result
-        self.unusedTime += min(globalClock.getDt(), 0.2)
-
-        while self.unusedTime >= self.simulation.settings.timeStep:
-            self.simulation.step()
-            self.unusedTime -= self.simulation.settings.timeStep
-
-        self.drawLidar()
-        self.drawCameraSensor()
-
-        # show both maps at the same time
-        for view, navigator in [
-            (self.mapView, self.lidarNavigator),
-            (self.visualMapView, self.visualNavigator)
-        ]:
-
-            view.draw(
-                task.time,
-                navigator.estimator.getPose(),
-                navigator.currentPath,
-                navigator.currentTarget
-            )
-
-        # camera follows behind rover
-        roverModel = self.rover.getModel()
-        heading = math.radians(roverModel.getH())
-
-        forwardX = -math.sin(heading)
-        forwardY = math.cos(heading)
-
-        self.camera.setPos(
-            roverModel.getX() - forwardX * self.cameraDistance,
-            roverModel.getY() - forwardY * self.cameraDistance,
-            roverModel.getZ() + self.cameraHeight
-        )
-
-        self.camera.lookAt(
-            roverModel.getX() + forwardX * 2,
-            roverModel.getY() + forwardY * 2,
-            roverModel.getZ() + 0.5
-        )
-
-        self.printStatus()
-
-        return Task.cont
+    if options["screenshot"]:
+        saveScreenshot(viewer, options)
+    else:
+        viewer.run()
 
 
 if __name__ == "__main__":
-
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument("--cave", choices=CAVE_NAMES, default="lunar_tube")
-    parser.add_argument(
-        "--pose",
-        choices=["scan_matching", "odometry", "perfect"],
-        default="scan_matching"
-    )
-    parser.add_argument("--seed", type=int, default=0)
-
-    arguments = parser.parse_args()
-
-    app = LavaTubeSim(
-        arguments.cave,
-        arguments.pose,
-        arguments.seed
-    )
-    app.run()
+    main()
