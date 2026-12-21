@@ -48,7 +48,9 @@ and `gap_1.6` to `gap_4.4` for the leg test. `--pose` can be `slam`, `slam_no_lo
 | `sim/view.py`, `sim/drawing.py` | the window |
 
 `navigator.py` never gets the true position or the true cave. Those are only used to make
-sensor readings, to hold the rover up, to score a run, and to draw the window. The `perfect`
+sensor readings, to move the rover and stop it at walls and drops, to score a run, and to draw the
+window. The legs feel the true ground before each move, like a touch sensor, and refuse drops and
+ground that is too steep or uneven, even if the map missed them. The `perfect`
 pose mode is a reference and does use the true position.
 
 ## How one step works
@@ -90,9 +92,10 @@ needs a graphics card, and pictures can differ slightly between computers.
 - **Kinematic:** the rover follows the ground and tilts, but wheel forces, dust and sinking are
   not simulated. Wheel slip is a random loss of distance.
 - **Leg motion:** changing the stance takes no time or energy and joint strength is not checked.
+- **Center of mass** heights in `settings.py` are assumed, and tipping is only checked sideways.
 - **Sensor errors** in `settings.py` are assumed values, not from a datasheet.
 - **Camera:** pictures are rendered with headlights, noise and automatic exposure. There is no
-  motion blur, lens dirt or dust. The spot where the rover lands is assumed to be safe, because
+  motion blur, lens dirt or dust. A circle of 2.6 m radius where the rover starts is assumed to be safe, because
   the camera cannot see the ground right beside the rover, so it can drive itself in between
   rocks it has not seen. Camera missions are limited to 900 s instead of 1500 s because
   rendering is slow, so many of them end "out of time".
@@ -104,3 +107,7 @@ All caves are made by `sim/caves.py`, so no model files are needed. They are sim
 shapes, not copies of real lava tubes. `long_tube` is about 155 m long and 14 to 18 m wide, with
 three ramps of about 11, 16 and 20 degrees. Older versions of this project used a cave model whose
 source could not be found, so it was replaced.
+
+## License
+
+MIT, see `LICENSE`.
